@@ -1,0 +1,12 @@
+diff --git a/index.d.ts b/index.d.ts
+index 2175b4c071081e4862069285979dc389c2286d31..9271cafb5a7a02bef19001980c715697ec5a3e38 100644
+--- a/index.d.ts
++++ b/index.d.ts
+@@ -1412,6 +1412,7 @@ declare namespace Dockerode {
+         sshAuthAgent?: string | undefined;
+         sshOptions?: ConnectConfig | undefined;
+         Promise?: typeof Promise | undefined;
++        engine?: "docker" | "podman" | undefined;
+     }
+ 
+     interface GetEventsOptions {

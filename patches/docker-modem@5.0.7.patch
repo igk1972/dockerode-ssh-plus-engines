@@ -1,0 +1,346 @@
+diff --git a/lib/modem.js b/lib/modem.js
+index b45a798..0c0acf1 100644
+--- a/lib/modem.js
++++ b/lib/modem.js
+@@ -13,46 +13,78 @@ var querystring = require('querystring'),
+   isWin = os.type() === 'Windows_NT',
+   stream = require('stream');
+ 
++var engineSockets = {
++// Windows socket path: //./pipe/docker_engine ( Windows 10 )
++// Linux & Darwin socket path is /var/run/docker.sock when running system-wide,
++// or $HOME/.docker/run/docker.sock in new Docker Desktop installs.
++  docker: {
++    unix: '/var/run/docker.sock',
++    windows: '//./pipe/docker_engine',
++  },
++  // Windows socket path: /mnt/wsl/podman-sockets/podman-machine-default/podman-root.sock
++  // Linux & Darwin socket path is /var/run/docker.sock when running system-wide,
++  // or /var/run/user/${USER_ID}/podman/podman.sock in rootless installs.
++  podman: {
++    unix: '/var/run/podman/podman.sock',
++    windows: '/mnt/wsl/podman-sockets/podman-machine-default/podman-root.sock',
++  },
++}
++
+ var defaultOpts = function () {
+   var host;
+   var opts = {};
+ 
+-  if (!process.env.DOCKER_HOST) {
+-    // Windows socket path: //./pipe/docker_engine ( Windows 10 )
+-    // Linux & Darwin socket path is /var/run/docker.sock when running system-wide,
+-    // or $HOME/.docker/run/docker.sock in new Docker Desktop installs.
+-    opts.socketPath = isWin ? '//./pipe/docker_engine' : findDefaultUnixSocket;
+-  } else if (process.env.DOCKER_HOST.indexOf('unix://') === 0) {
++  opts.engine = process.env.CONTAINER_HOST ? 'podman' : 'docker';
++
++  var envHost = process.env.DOCKER_HOST || process.env.CONTAINER_HOST;
++
++  if (!envHost) {
++    opts.socketPath = isWin ? engineSockets[engine].windows : findDefaultUnixSocket;
++  } else if (envHost.indexOf('unix://') === 0) {
+     // Strip off unix://, fall back to default if unix:// was passed without a path
+-    opts.socketPath = process.env.DOCKER_HOST.substring(7) || findDefaultUnixSocket;
+-  } else if (process.env.DOCKER_HOST.indexOf('npipe://') === 0) {
++    opts.socketPath = envHost.substring(7) || findDefaultUnixSocket;
++  } else if (envHost.indexOf('npipe://') === 0) {
+     // Strip off npipe://, fall back to default of //./pipe/docker_engine if
+     // npipe:// was passed without a path
+-    opts.socketPath = process.env.DOCKER_HOST.substring(8) || '//./pipe/docker_engine';
++    opts.socketPath = envHost.substring(8) || engineSockets[engine].windows;
+   } else {
+-    var hostStr = process.env.DOCKER_HOST;
++    var hostStr = envHost;
+     if (hostStr.indexOf('\/\/') < 0) {
+       hostStr = 'tcp://' + hostStr;
+     }
+     try {
+       host = new url.URL(hostStr);
+     } catch (err) {
+-      throw new Error('DOCKER_HOST env variable should be something like tcp://localhost:1234');
++      throw new Error('DOCKER_HOST or CONTAINER_HOST env variable should be something like tcp://localhost:1234');
+     }
+ 
++    opts.host = host.hostname;
+     opts.port = host.port;
+ 
+     if (process.env.DOCKER_TLS_VERIFY === '1' || opts.port === '2376') {
+       opts.protocol = 'https';
+     } else if (host.protocol === 'ssh:') {
+       opts.protocol = 'ssh';
+-      opts.username = host.username;
+       opts.sshOptions = {
+         agent: process.env.SSH_AUTH_SOCK,
++        host: host.hostname,
++        port: host.port,
++        username: host.username,
++      }
++      var privateKeyFile = process.env.CONTAINER_SSHKEY
++      if (privateKeyFile) {
++        if (fs.existsSync(privateKeyFile)) {
++          opts.sshOptions.privateKey = fs.readFileSync(privateKeyFile);
++        } else {
++          throw new Error(`CONTAINER_SSHKEY env variable setup ssh private key file (${privateKeyFile}), but not found`)
++        }
+       }
++      delete opts.host;
++      delete opts.port;
++      delete opts.username;
+     } else {
+       opts.protocol = 'http';
+-    }
++   }
+ 
+     if (process.env.DOCKER_PATH_PREFIX) {
+       opts.pathPrefix = process.env.DOCKER_PATH_PREFIX;
+@@ -61,7 +93,6 @@ var defaultOpts = function () {
+       opts.pathPrefix = '/';
+     }
+ 
+-    opts.host = host.hostname;
+ 
+     if (process.env.DOCKER_CERT_PATH) {
+       opts.ca = splitca(path.join(process.env.DOCKER_CERT_PATH, 'ca.pem'));
+@@ -77,13 +108,28 @@ var defaultOpts = function () {
+   return opts;
+ };
+ 
+-var findDefaultUnixSocket = function () {
+-  return new Promise(function (resolve) {
+-    var userDockerSocket = path.join(os.homedir(), '.docker', 'run', 'docker.sock');
+-    fs.access(userDockerSocket, function (err) {
+-      if (err) resolve('/var/run/docker.sock');
+-      else resolve(userDockerSocket);
+-    })
++var findDefaultUnixSocket = function (engine = 'docker') {
++  var socket = engineSockets[this.engine].unix;
++  return new Promise(function (resolve, reject) {
++    switch (engine) {
++      case 'docker':
++        var userDockerSocket = path.join(os.homedir(), '.docker', ...socket.split('/').slice(2));
++        fs.access(userDockerSocket, function (err) {
++          if (err) resolve(socket);
++          else resolve(userDockerSocket);
++        })
++        break;
++      case 'podman':
++        var userPodmanSocket = path.join('', 'var', 'run', os.userInfo().uid.toString(), ...socket.split('/').slice(2));
++        fs.access(userPodmanSocket, function (err) {
++          if (err) resolve(socket);
++          else resolve(userPodmanSocket);
++        })
++        break;
++      default:
++        reject(new Error('Unknown engine'));
++        break;
++    }
+   });
+ }
+ 
+@@ -92,6 +138,8 @@ var Modem = function (options) {
+   var optDefaults = defaultOpts();
+   var opts = Object.assign({}, optDefaults, options);
+ 
++  this.engine = opts.engine;
++
+   this.host = opts.host;
+ 
+   if (!this.host) {
+@@ -121,6 +169,115 @@ var Modem = function (options) {
+     this.protocol = 'https';
+   }
+   this.protocol = opts.protocol || this.protocol || 'http';
++  this.engine = opts.engine || 'docker';
++
++  // Bun's node:http ignores http.Agent.createConnection, which the ssh transport
++  // relies on. Under Bun, bridge ssh through a local unix socket instead so the
++  // standard `protocol: 'ssh'` path keeps working.
++  if (this.protocol === 'ssh' && process.versions && process.versions.bun) {
++    this.sshBridge = true;
++    this.socketPath = this.createSshBridge.bind(this);
++  }
++};
++
++var sshBridgeCounter = 0;
++
++// Establish an ssh connection and forward the remote engine API socket onto a
++// local unix socket (no remote CLI involved — a direct socket-to-socket tunnel),
++// so a runtime without http.Agent.createConnection support (Bun) can reach the
++// engine through a plain socketPath. Everything is unref()'d so the connection
++// never keeps the process alive past its work.
++Modem.prototype.createSshBridge = function () {
++  var self = this;
++  var net = require('net');
++  var Client = require('ssh2').Client;
++  var localSocket = path.join(os.tmpdir(), 'docker-modem-' + process.pid + '-' + (sshBridgeCounter++) + '.sock');
++  return new Promise(function (resolve, reject) {
++    var conn = new Client();
++    var underlying = net.connect({ host: self.sshOptions.host, port: self.sshOptions.port || 22 });
++    underlying.unref();
++    underlying.once('error', reject);
++    conn.once('ready', function () {
++      try { if (fs.existsSync(localSocket)) fs.unlinkSync(localSocket); } catch (e) {}
++      var server = net.createServer(function (client) {
++        client.unref();
++        client.pause();
++        var buffered = [];
++        var onData = function (chunk) { buffered.push(chunk); };
++        client.on('data', onData);
++        var remoteSocket = self.sshOptions.socketPath || (engineSockets[self.engine] || engineSockets.docker).unix;
++        conn.openssh_forwardOutStreamLocal(remoteSocket, function (err, stream) {
++          if (err) return void client.destroy(err);
++          buffered.forEach(function (chunk) { stream.write(chunk); });
++          client.removeListener('data', onData);
++          client.on('data', function (chunk) { stream.write(chunk); });
++          stream.on('data', function (chunk) { client.write(chunk); });
++          client.on('end', function () { stream.end(); });
++          stream.on('end', function () { client.end(); });
++          client.on('error', function () { stream.destroy(); });
++          stream.on('error', function () { client.destroy(); });
++          client.resume();
++        });
++      });
++      server.once('error', reject);
++      server.listen(localSocket, function () { server.unref(); resolve(localSocket); });
++      self._sshBridgeConn = conn;
++      self._sshBridgeServer = server;
++    }).once('error', reject).connect(Object.assign({}, self.sshOptions, { sock: underlying }));
++  });
++};
++
++// Hijack (attach/exec) over the Bun ssh bridge: send a raw HTTP request straight to
++// the local bridge socket and return that socket as the bidirectional stream, instead
++// of going through Bun's node:http client (which cannot surface an upgraded socket).
++Modem.prototype.buildHijackBridge = function (options, data, callback) {
++  var net = require('net');
++  var hasBody = typeof data === 'string' || Buffer.isBuffer(data);
++  var headers = Object.assign({ Host: 'localhost' }, options.headers || {});
++  if (hasBody) headers['Content-Length'] = Buffer.byteLength(data);
++
++  var head = (options.method || 'GET') + ' ' + options.path + ' HTTP/1.1\r\n';
++  Object.keys(headers).forEach(function (k) { head += k + ': ' + headers[k] + '\r\n'; });
++  head += '\r\n';
++
++  var sock = net.connect(options.socketPath);
++  var settled = false;
++  var buf = Buffer.alloc(0);
++
++  sock.once('connect', function () {
++    sock.write(head);
++    if (hasBody) sock.write(data);
++  });
++
++  function onError(err) { if (!settled) { settled = true; callback(err, null); } }
++  sock.once('error', onError);
++
++  function onHeaders(chunk) {
++    buf = Buffer.concat([buf, chunk]);
++    var idx = buf.indexOf('\r\n\r\n');
++    if (idx === -1) return;
++    sock.removeListener('data', onHeaders);
++    var statusLine = buf.slice(0, buf.indexOf('\r\n')).toString();
++    var m = statusLine.match(/HTTP\/1\.1 (\d+)/);
++    var status = m ? parseInt(m[1], 10) : 0;
++    var rest = buf.slice(idx + 4);
++    if (status === 101) {
++      settled = true;
++      sock.removeListener('error', onError);
++      if (rest.length) sock.unshift(rest);
++      return callback(null, sock);
++    }
++    var body = rest.toString();
++    sock.on('data', function (c) { body += c; });
++    sock.once('close', function () {
++      if (settled) return;
++      settled = true;
++      var err = new Error('(HTTP code ' + status + ') unexpected - ' + body);
++      err.statusCode = status;
++      callback(err, null);
++    });
++  }
++  sock.on('data', onHeaders);
+ };
+ 
+ Modem.prototype.dial = function (options, callback) {
+@@ -232,10 +389,15 @@ Modem.prototype.dial = function (options, callback) {
+ 
+   if (this.socketPath) {
+     // SocketPath may be a function that can return a promise:
+-    this.getSocketPath().then((socketPath) => {
+-      optionsf.socketPath = socketPath;
++    if (typeof this.socketPath === 'function') {
++      this.getSocketPath(this.engine).then((socketPath) => {
++        optionsf.socketPath = socketPath;
++        this.buildRequest(optionsf, options, data, callback);
++      }).catch(callback);
++    } else {
++      optionsf.socketPath = this.socketPath;
+       this.buildRequest(optionsf, options, data, callback);
+-    });
++    }
+   } else {
+     var urlp = url.parse(address);
+     optionsf.hostname = urlp.hostname;
+@@ -263,13 +425,21 @@ Modem.prototype.buildRequest = function (options, context, data, callback) {
+   var connectionTimeoutTimer;
+   var finished = false;
+ 
+-  var opts = self.protocol === 'ssh' ? Object.assign(options, {
+-    agent: ssh(Object.assign({}, self.sshOptions, {
++  // Bun cannot hijack a socket out of its node:http client (no 'upgrade' event over
++  // unix sockets, and the post-101 socket is not writable). For hijacked endpoints
++  // (attach/exec) talk to the bridge socket directly with a raw HTTP request and hand
++  // the full-duplex socket back.
++  if (self.sshBridge && context.hijack === true) {
++    return self.buildHijackBridge(options, data, callback);
++  }
++
++  var opts = (self.protocol === 'ssh' && !self.sshBridge) ? Object.assign(options, {
++    agent: ssh(Object.assign({}, {
+       'host': self.host,
+       'port': self.port,
+       'username': self.username,
+       'password': self.password,
+-    })),
++    }, self.sshOptions), self.engine),
+     protocol: 'http:',
+   }) : options;
+ 
+diff --git a/lib/ssh.js b/lib/ssh.js
+index c4a14f7..8992784 100644
+--- a/lib/ssh.js
++++ b/lib/ssh.js
+@@ -1,20 +1,20 @@
+ var Client = require('ssh2').Client,
+   http = require('http');
+ 
+-module.exports = function (opt) {
++module.exports = function (opt, engine = 'docker') {
+   var conn = new Client();
+   var agent = new http.Agent();
+ 
+   agent.createConnection = function (options, fn) {
+     try {
+       conn.once('ready', function () {
+-        conn.exec('docker system dial-stdio', function (err, stream) {
++        conn.exec(`${engine} system dial-stdio`, function (err, stream) {
+           if (err) {
+             handleError(err , fn);
+           }
+ 
+           fn(null, stream);
+-          
++
+           stream.addListener('error', (err) => {
+             handleError(err, fn);
+           });
+@@ -28,7 +28,7 @@ module.exports = function (opt) {
+       })
+         .connect(opt);
+       conn.once('end', () => agent.destroy());
+-      
++
+     } catch (err) {
+       handleError(err);
+     }

@@ -1,0 +1,12 @@
+diff --git a/index.d.ts b/index.d.ts
+index ad29e951cf601f2b780c5ed4bf210b2427d6a23a..c475091cecb9a9dc7ec9df249cf2df2b5dba420a 100644
+--- a/index.d.ts
++++ b/index.d.ts
+@@ -34,6 +34,7 @@ declare namespace DockerModem {
+         agent?: Agent | undefined;
+         headers?: OutgoingHttpHeaders | undefined;
+         Promise?: typeof Promise | undefined;
++        engine?: "docker" | "podman" | undefined;
+     }
+ 
+     interface DialOptions {
