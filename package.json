@@ -1,0 +1,18 @@
+{
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "@types/bun": "latest",
+    "@types/node": "latest",
+    "@types/docker-modem": "3.0.6",
+    "@types/dockerode": "3.3.47"
+  },
+  "dependencies": {
+    "dockerode": "5.0.1"
+  },
+  "patchedDependencies": {
+    "@types/docker-modem@3.0.6": "patches/@types%2Fdocker-modem@3.0.6.patch",
+    "@types/dockerode@3.3.47": "patches/@types%2Fdockerode@3.3.47.patch",
+    "docker-modem@5.0.7": "patches/docker-modem@5.0.7.patch"
+  }
+}
